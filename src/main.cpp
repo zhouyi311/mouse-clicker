@@ -3,11 +3,15 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include <timeapi.h>
+#include <winhttp.h>
 
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <string>
 #include <thread>
+
+#include "version.h"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -16,8 +20,11 @@ namespace {
 constexpr int ID_BTN_ADMIN = 900;
 constexpr int ID_TRAY_SHOW = 901;
 constexpr int ID_TRAY_EXIT = 902;
-constexpr int ID_BTN_GITHUB = 903;
-constexpr const wchar_t* kRepoUrl = L"https://github.com/zhouyi311/mouse-clicker";
+constexpr int ID_BTN_UPDATE = 903;
+constexpr int ID_BTN_WEBSITE = 904;
+constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
+constexpr const wchar_t* kWebsiteUrl = L"https://ez2run.com";
+constexpr const wchar_t* kReleasesUrl = L"https://github.com/zhouyi311/mouse-clicker/releases/latest";
 constexpr UINT_PTR ID_TIMER_STATUS = 1;
 constexpr UINT WM_TRAY = WM_APP + 1;
 
@@ -43,7 +50,7 @@ std::atomic<bool> g_quit{false};
 
 const wchar_t* kMouseActions[] = {L"Left button", L"Right button", L"Middle button", L"Side button 1", L"Side button 2", L"Wheel up", L"Wheel down"};
 
-HWND g_hwnd = nullptr, g_status = nullptr;
+HWND g_hwnd = nullptr, g_status = nullptr, g_btnUpdate = nullptr;
 bool g_loading = true;
 std::wstring g_iniPath;
 NOTIFYICONDATAW g_nid{};
@@ -151,6 +158,113 @@ std::wstring KeyName(int vk) {
 
 bool IsModifierVk(int vk) {
     return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN;
+}
+
+// ---------- update check ----------
+enum UpdateResult : int { UPD_ERROR = 0, UPD_LATEST, UPD_AVAILABLE, UPD_NONE };
+
+// Parses "v1.2.3" / "1.2.3" (missing parts = 0).
+bool ParseVersion(const std::string& s, int v[3]) {
+    size_t i = (!s.empty() && (s[0] == 'v' || s[0] == 'V')) ? 1 : 0;
+    for (int k = 0; k < 3; ++k) {
+        v[k] = 0;
+        bool any = false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            v[k] = v[k] * 10 + (s[i] - '0');
+            if (v[k] > 1000000) return false;
+            ++i;
+            any = true;
+        }
+        if (k == 0 && !any) return false;
+        if (i < s.size() && s[i] == '.') ++i;
+        else break;
+    }
+    return true;
+}
+
+// Runs on a worker thread; reports back with WM_UPDATE_DONE (wParam = UpdateResult, lParam = new std::wstring* tag).
+void CheckUpdateThread(HWND hwnd) {
+    int result = UPD_ERROR;
+    std::string body;
+    int status = 0;
+    if (HINTERNET ses = WinHttpOpen(L"AutoClicker-UpdateCheck", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)) {
+        WinHttpSetTimeouts(ses, 5000, 5000, 5000, 8000);
+        if (HINTERNET con = WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0)) {
+            if (HINTERNET req = WinHttpOpenRequest(con, L"GET", L"/repos/zhouyi311/mouse-clicker/releases/latest", nullptr,
+                                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
+                if (WinHttpSendRequest(req, L"Accept: application/vnd.github+json", static_cast<DWORD>(-1L),
+                                       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req, nullptr)) {
+                    DWORD sz = sizeof(status);
+                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+                    DWORD avail = 0;
+                    while (body.size() < 262144 && WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+                        std::string chunk(avail, '\0');
+                        DWORD got = 0;
+                        if (!WinHttpReadData(req, chunk.data(), avail, &got) || got == 0) break;
+                        body.append(chunk, 0, got);
+                    }
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(con);
+        }
+        WinHttpCloseHandle(ses);
+    }
+
+    auto* tag = new std::wstring;
+    if (status == 404) {
+        result = UPD_NONE;
+    } else if (status == 200) {
+        size_t k = body.find("\"tag_name\"");
+        size_t q1 = (k == std::string::npos) ? k : body.find('"', body.find(':', k) + 1);
+        size_t q2 = (q1 == std::string::npos) ? q1 : body.find('"', q1 + 1);
+        if (q2 != std::string::npos) {
+            std::string t = body.substr(q1 + 1, q2 - q1 - 1);
+            int latest[3], cur[3] = {APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH};
+            if (ParseVersion(t, latest)) {
+                bool newer = false;
+                for (int i = 0; i < 3; ++i) {
+                    if (latest[i] != cur[i]) { newer = latest[i] > cur[i]; break; }
+                }
+                result = newer ? UPD_AVAILABLE : UPD_LATEST;
+                tag->assign(t.begin(), t.end());
+            }
+        }
+    }
+    if (!PostMessageW(hwnd, WM_UPDATE_DONE, static_cast<WPARAM>(result), reinterpret_cast<LPARAM>(tag))) delete tag;
+}
+
+void StartUpdateCheck() {
+    EnableWindow(g_btnUpdate, FALSE);
+    SetWindowTextW(g_btnUpdate, L"Checking...");
+    std::thread(CheckUpdateThread, g_hwnd).detach();
+}
+
+void OnUpdateDone(WPARAM result, std::wstring tag) {
+    EnableWindow(g_btnUpdate, TRUE);
+    SetWindowTextW(g_btnUpdate, L"Check Update");
+    switch (result) {
+    case UPD_LATEST:
+        MessageBoxW(g_hwnd, (L"You are up to date (version " + std::to_wstring(APP_VER_MAJOR) + L"." +
+                             std::to_wstring(APP_VER_MINOR) + L"." + std::to_wstring(APP_VER_PATCH) + L").").c_str(),
+                    L"Check Update", MB_OK | MB_ICONINFORMATION);
+        break;
+    case UPD_AVAILABLE:
+        if (MessageBoxW(g_hwnd, (L"A new version (" + tag + L") is available.\n\nOpen the download page?").c_str(),
+                        L"Check Update", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+            ShellExecuteW(g_hwnd, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case UPD_NONE:
+        MessageBoxW(g_hwnd, L"No release has been published yet.", L"Check Update", MB_OK | MB_ICONINFORMATION);
+        break;
+    default:
+        MessageBoxW(g_hwnd, L"Could not check for updates.\nPlease check your internet connection and try again.",
+                    L"Check Update", MB_OK | MB_ICONWARNING);
+        break;
+    }
 }
 
 // ---------- settings ----------
@@ -304,7 +418,8 @@ void OnCommand(WPARAM wp) {
     int id = LOWORD(wp), code = HIWORD(wp);
     if (g_loading) return;
     if (id == ID_BTN_ADMIN) { RelaunchAsAdmin(); return; }
-    if (id == ID_BTN_GITHUB) { ShellExecuteW(g_hwnd, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL); return; }
+    if (id == ID_BTN_UPDATE) { StartUpdateCheck(); return; }
+    if (id == ID_BTN_WEBSITE) { ShellExecuteW(g_hwnd, L"open", kWebsiteUrl, nullptr, nullptr, SW_SHOWNORMAL); return; }
     if (id == ID_TRAY_SHOW) { ShowMainWindow(); return; }
     if (id == ID_TRAY_EXIT) { DestroyWindow(g_hwnd); return; }
     if (id < 100 || id >= 120) return;
@@ -386,7 +501,8 @@ void OnCreate(HWND hwnd) {
     HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 140, 321, 170, 28, ID_BTN_ADMIN, font);
     if (elevated) EnableWindow(btn, FALSE);
 
-    MakeChild(L"BUTTON", L"GitHub: zhouyi311/mouse-clicker", BS_PUSHBUTTON | WS_TABSTOP, 12, 357, 298, 26, ID_BTN_GITHUB, font);
+    g_btnUpdate = MakeChild(L"BUTTON", L"Check Update", BS_PUSHBUTTON | WS_TABSTOP, 12, 357, 143, 26, ID_BTN_UPDATE, font);
+    MakeChild(L"BUTTON", L"Website", BS_PUSHBUTTON | WS_TABSTOP, 167, 357, 143, 26, ID_BTN_WEBSITE, font);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
@@ -416,6 +532,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (grp.enabled) grp.running = !grp.running.load();
         }
         return 0;
+    case WM_UPDATE_DONE: {
+        std::unique_ptr<std::wstring> tag(reinterpret_cast<std::wstring*>(lp));
+        OnUpdateDone(wp, *tag);
+        return 0;
+    }
     case WM_TIMER:
         UpdateStatus();
         return 0;

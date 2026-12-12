@@ -11,4 +11,4 @@ target_compile_definitions(mouse_clicker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND
 if(MSVC)
   target_compile_options(mouse_clicker PRIVATE /utf-8 /W4)
 endif()
-target_link_libraries(mouse_clicker PRIVATE user32 shell32 comctl32 winmm)
+target_link_libraries(mouse_clicker PRIVATE user32 shell32 comctl32 winmm winhttp)
