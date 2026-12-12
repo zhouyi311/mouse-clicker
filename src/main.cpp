@@ -132,6 +132,11 @@ bool IsElevated() {
     return result;
 }
 
+// Icon embedded from app.rc (resource id 1), loaded at the requested size.
+HICON AppIcon(int size) {
+    return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+}
+
 std::wstring KeyName(int vk) {
     LONG lp = static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) << 16;
     if (IsExtendedKey(vk)) lp |= 1 << 24;
@@ -383,7 +388,7 @@ void OnCreate(HWND hwnd) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = AppIcon(GetSystemMetrics(SM_CXSMICON));
     wcscpy_s(g_nid.szTip, L"Auto Clicker");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
@@ -461,7 +466,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = AppIcon(GetSystemMetrics(SM_CXICON));
+    wc.hIconSm = AppIcon(GetSystemMetrics(SM_CXSMICON));
     wc.lpszClassName = L"MouseClickerWnd";
     RegisterClassExW(&wc);
 
