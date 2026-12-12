@@ -16,6 +16,8 @@ namespace {
 constexpr int ID_BTN_ADMIN = 900;
 constexpr int ID_TRAY_SHOW = 901;
 constexpr int ID_TRAY_EXIT = 902;
+constexpr int ID_BTN_GITHUB = 903;
+constexpr const wchar_t* kRepoUrl = L"https://github.com/zhouyi311/mouse-clicker";
 constexpr UINT_PTR ID_TIMER_STATUS = 1;
 constexpr UINT WM_TRAY = WM_APP + 1;
 
@@ -302,6 +304,7 @@ void OnCommand(WPARAM wp) {
     int id = LOWORD(wp), code = HIWORD(wp);
     if (g_loading) return;
     if (id == ID_BTN_ADMIN) { RelaunchAsAdmin(); return; }
+    if (id == ID_BTN_GITHUB) { ShellExecuteW(g_hwnd, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL); return; }
     if (id == ID_TRAY_SHOW) { ShowMainWindow(); return; }
     if (id == ID_TRAY_EXIT) { DestroyWindow(g_hwnd); return; }
     if (id < 100 || id >= 120) return;
@@ -382,6 +385,8 @@ void OnCreate(HWND hwnd) {
     MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 327, 120, 20, -1, font);
     HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 140, 321, 170, 28, ID_BTN_ADMIN, font);
     if (elevated) EnableWindow(btn, FALSE);
+
+    MakeChild(L"BUTTON", L"GitHub: zhouyi311/mouse-clicker", BS_PUSHBUTTON | WS_TABSTOP, 12, 357, 298, 26, ID_BTN_GITHUB, font);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
@@ -472,7 +477,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, 320, 360};
+    RECT rc{0, 0, 320, 395};
     AdjustWindowRect(&rc, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Auto Clicker", style, CW_USEDEFAULT, CW_USEDEFAULT,
                                 rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
