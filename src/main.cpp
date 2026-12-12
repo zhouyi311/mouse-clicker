@@ -6,7 +6,9 @@
 #include <winhttp.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -22,6 +24,7 @@ constexpr int ID_TRAY_SHOW = 901;
 constexpr int ID_TRAY_EXIT = 902;
 constexpr int ID_BTN_UPDATE = 903;
 constexpr int ID_BTN_WEBSITE = 904;
+constexpr int ID_CHK_SOUND = 905;
 constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
 constexpr const wchar_t* kWebsiteUrl = L"https://ez2run.com";
 constexpr const wchar_t* kReleasesUrl = L"https://github.com/zhouyi311/mouse-clicker/releases/latest";
@@ -47,10 +50,11 @@ struct Group {
 };
 Group g_groups[2];
 std::atomic<bool> g_quit{false};
+std::atomic<bool> g_sound{true};
 
 const wchar_t* kMouseActions[] = {L"Left button", L"Right button", L"Middle button", L"Side button 1", L"Side button 2", L"Wheel up", L"Wheel down"};
 
-HWND g_hwnd = nullptr, g_status = nullptr, g_btnUpdate = nullptr;
+HWND g_hwnd = nullptr, g_status = nullptr, g_btnUpdate = nullptr, g_chkSound = nullptr;
 bool g_loading = true;
 std::wstring g_iniPath;
 NOTIFYICONDATAW g_nid{};
@@ -158,6 +162,41 @@ std::wstring KeyName(int vk) {
 
 bool IsModifierVk(int vk) {
     return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN;
+}
+
+// ---------- start/stop beeps ----------
+// Start = "1 2" (rising), stop = "2 1" (falling); the keyboard group is one octave higher.
+// A single audio thread plays the newest request, so mashing the hotkey never queues up.
+std::mutex g_sndMutex;
+std::condition_variable g_sndCv;
+int g_sndRequest = -1;  // group * 2 + (start ? 1 : 0), or -1 for none
+
+void RequestTone(int group, bool start) {
+    if (!g_sound) return;
+    {
+        std::lock_guard<std::mutex> lk(g_sndMutex);
+        g_sndRequest = group * 2 + (start ? 1 : 0);
+    }
+    g_sndCv.notify_one();
+}
+
+void SoundWorker() {
+    constexpr int kHz[2] = {523, 587};  // C5, D5
+    constexpr DWORD kMs = 60;
+    std::unique_lock<std::mutex> lk(g_sndMutex);
+    while (true) {
+        g_sndCv.wait(lk, [] { return g_quit.load() || g_sndRequest >= 0; });
+        if (g_quit) return;
+        int req = g_sndRequest;
+        g_sndRequest = -1;
+        lk.unlock();
+        int group = req / 2;
+        bool start = (req % 2) != 0;
+        int mul = group == G_KEYBOARD ? 2 : 1;
+        Beep(kHz[start ? 0 : 1] * mul, kMs);
+        Beep(kHz[start ? 1 : 0] * mul, kMs);
+        lk.lock();
+    }
 }
 
 // ---------- update check ----------
@@ -270,6 +309,7 @@ void OnUpdateDone(WPARAM result, std::wstring tag) {
 // ---------- settings ----------
 void LoadSettings() {
     const wchar_t* ini = g_iniPath.c_str();
+    g_sound = GetPrivateProfileIntW(L"general", L"sound", 1, ini) != 0;
     for (int g = 0; g < 2; ++g) {
         Group& grp = g_groups[g];
         bool mouse = g == G_MOUSE;
@@ -289,6 +329,7 @@ void LoadSettings() {
 }
 
 void SaveSettings() {
+    WritePrivateProfileStringW(L"general", L"sound", g_sound ? L"1" : L"0", g_iniPath.c_str());
     for (auto& grp : g_groups) {
         auto put = [&](const wchar_t* k, int v) {
             WritePrivateProfileStringW(grp.section, k, std::to_wstring(v).c_str(), g_iniPath.c_str());
@@ -418,6 +459,13 @@ void OnCommand(WPARAM wp) {
     int id = LOWORD(wp), code = HIWORD(wp);
     if (g_loading) return;
     if (id == ID_BTN_ADMIN) { RelaunchAsAdmin(); return; }
+    if (id == ID_CHK_SOUND) {
+        if (code == BN_CLICKED) {
+            g_sound = SendMessageW(g_chkSound, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SaveSettings();
+        }
+        return;
+    }
     if (id == ID_BTN_UPDATE) { StartUpdateCheck(); return; }
     if (id == ID_BTN_WEBSITE) { ShellExecuteW(g_hwnd, L"open", kWebsiteUrl, nullptr, nullptr, SW_SHOWNORMAL); return; }
     if (id == ID_TRAY_SHOW) { ShowMainWindow(); return; }
@@ -497,8 +545,10 @@ void OnCreate(HWND hwnd) {
     g_status = MakeChild(L"STATIC", L"", SS_LEFT, 12, 296, 298, 20, -1, font);
 
     bool elevated = IsElevated();
-    MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 327, 120, 20, -1, font);
-    HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 140, 321, 170, 28, ID_BTN_ADMIN, font);
+    MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 327, 68, 20, -1, font);
+    g_chkSound = MakeChild(L"BUTTON", L"Sound", BS_AUTOCHECKBOX | WS_TABSTOP, 82, 325, 60, 22, ID_CHK_SOUND, font);
+    SendMessageW(g_chkSound, BM_SETCHECK, g_sound ? BST_CHECKED : BST_UNCHECKED, 0);
+    HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 148, 321, 162, 28, ID_BTN_ADMIN, font);
     if (elevated) EnableWindow(btn, FALSE);
 
     g_btnUpdate = MakeChild(L"BUTTON", L"Check Update", BS_PUSHBUTTON | WS_TABSTOP, 12, 357, 143, 26, ID_BTN_UPDATE, font);
@@ -529,7 +579,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (wp >= 1 && wp <= 2) {
             Group& grp = g_groups[wp - 1];
-            if (grp.enabled) grp.running = !grp.running.load();
+            if (grp.enabled) {
+                bool now = !grp.running.load();
+                grp.running = now;
+                RequestTone(static_cast<int>(wp - 1), now);
+            }
         }
         return 0;
     case WM_UPDATE_DONE: {
@@ -606,6 +660,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_loading = false;
 
     std::thread workers[2] = {std::thread(Worker, 0), std::thread(Worker, 1)};
+    std::thread sound(SoundWorker);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
@@ -617,7 +672,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         }
     }
     g_quit = true;
+    g_sndCv.notify_all();
     for (auto& w : workers) w.join();
+    sound.join();
     timeEndPeriod(1);
     return static_cast<int>(msg.wParam);
 }

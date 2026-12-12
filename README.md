@@ -23,6 +23,7 @@ Numbers measured on Windows 11 with the release build; yours will vary a little.
 - **Mouse group**: left / right / middle / side 1 / side 2 button, wheel up / wheel down.
 - **Keyboard group**: any single key (click the button, then press the key).
 - Each group has its own enable checkbox, hotkey and interval (ms). Press the hotkey once to start, again to stop. Both groups can run at the same time.
+- **Start/stop beeps**: a quick rising "1-2" when a group starts, a falling "2-1" when it stops (the keyboard group is one octave higher, so you can tell them apart by ear). Untick **Sound** to mute.
 - Closing or minimizing the window hides it to the tray; use the tray menu to exit.
 - "Get Administrator Rights" relaunches the app elevated, which is needed to click into apps running as administrator.
 - **Check Update** looks for a newer release and offers to open the download page. **Website** opens [ez2run.com](https://ez2run.com).
