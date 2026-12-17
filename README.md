@@ -21,11 +21,11 @@ Numbers measured on Windows 11 with the release build; yours will vary a little.
 ## Features
 
 - **Mouse group**: left / right / middle / side 1 / side 2 button, wheel up / wheel down.
-- **Keyboard group**: any single key (click the button, then press the key).
-- Each group has its own **Enable** checkbox (on the title line), hotkey and interval (ms). Press the hotkey once to start, again to stop. Both groups can run at the same time.
+- **Keyboard group**: any single key (click the button, then press the key), sent as a standard key or as a hardware **Scan code** (pick in the dropdown; try Scan code if a program ignores the standard mode).
+- Each group has its own **Enable** checkbox (on the title line), **Start/Stop Key** and interval (ms). By default one key toggles; set a different Stop key to have separate start and stop keys. Both groups can run at the same time. The state (Running / Ready / Disabled) is shown in color next to the title, and the tray icon flashes magenta while anything is running.
 - **Start/stop beeps**, played as one smooth sound: the mouse group is a quick rising "1-2" on start and a falling "2-1" on stop; the keyboard group is one octave higher and has three notes ("1-2-3" / "3-2-1"), so you can tell them apart by ear. Untick **Sound** to mute.
 - Closing or minimizing the window hides it to the tray (Enter / Esc / OK do the same); use the tray menu to exit. Only one instance runs at a time: starting it again brings the first one forward.
-- **Get Administrator Rights** relaunches the app elevated, which is needed to click into apps running as administrator.
+- **Re-run as Admin** relaunches the app elevated, which is needed to click into apps running as administrator.
 - **Check Update** looks for a newer release and shows the result on the button itself ("Up to date", "Download 1.x.x", ...). Clicking "Download" opens the release page. **About** has the version and links to [ez2run.com](https://ez2run.com) and GitHub.
 - **Settings** are saved to `mouse_clicker.ini` in `%APPDATA%\AutoClicker`. Tick **Keep settings next to the exe** to make the app fully portable (an ini next to the exe is always used when present). **Remove settings...** deletes the settings file(s) and exits.
 

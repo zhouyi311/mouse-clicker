@@ -39,7 +39,7 @@ constexpr UINT_PTR ID_TIMER_STATUS = 1;
 constexpr UINT WM_TRAY = WM_APP + 1;
 
 // Per-group control ids: base + offset.
-enum : int { OFF_ENABLE = 1, OFF_HOTKEY = 2, OFF_KEY = 3, OFF_INTERVAL = 4 };
+enum : int { OFF_ENABLE = 1, OFF_HOTKEY = 2, OFF_KEY = 3, OFF_INTERVAL = 4, OFF_MODE = 5, OFF_STOP = 6 };
 int GroupBase(int g) { return 100 + g * 10; }
 
 constexpr int G_MOUSE = 0;
@@ -49,11 +49,17 @@ struct Group {
     const wchar_t* section;
     std::atomic<bool> enabled{false};
     std::atomic<bool> running{false};
-    std::atomic<int> hotkey{0};    // virtual-key code
+    std::atomic<int> hotkey{0};    // Start key (virtual-key code); also the toggle key when equal to stopKey
+    std::atomic<int> stopKey{0};   // Stop key; same as hotkey = one key toggles start/stop
     std::atomic<int> key{0};       // mouse: action index 0..6, keyboard: virtual-key code
     std::atomic<int> interval{100};
+    std::atomic<int> inputMode{0};  // keyboard only: 0 = virtual key, 1 = scan code
     bool hotkeyOk = false;
-    HWND hEnable = nullptr, hHotkey = nullptr, hKey = nullptr, hInterval = nullptr;
+    HWND hEnable = nullptr, hHotkey = nullptr, hKey = nullptr, hInterval = nullptr, hMode = nullptr, hStop = nullptr;
+    HWND hBox = nullptr, hState = nullptr;  // group box and the colored state label on its title line
+    int top = 0;
+    std::wstring stateText;
+    COLORREF stateColor = 0;
 };
 Group g_groups[2];
 std::atomic<bool> g_quit{false};
@@ -69,6 +75,8 @@ HANDLE g_mutex = nullptr;  // single-instance guard
 enum class UpdUi { Idle, Checking, Latest, None, Failed, Available };
 UpdUi g_updUi = UpdUi::Idle;
 NOTIFYICONDATAW g_nid{};
+HICON g_iconOn = nullptr, g_iconOff = nullptr, g_iconDim = nullptr;  // tray icon: original colors when idle, magenta / dark magenta flashing while running
+int g_trayFrame = 0;  // 0 idle, 1 magenta, 2 dark magenta
 HWND g_capWnd = nullptr;  // control currently capturing a key, if any
 std::wstring g_notice;
 ULONGLONG g_noticeUntil = 0;
@@ -111,34 +119,64 @@ void MouseAction(int a) {
     SendInput(n, in, sizeof(INPUT));
 }
 
-void KeyAction(int vk) {
+// scanMode = false: send the virtual key. scanMode = true: send the hardware scan code instead (wVk = 0),
+// for programs that read scan codes or handle the two kinds of event differently.
+void KeyAction(int vk, bool scanMode) {
     INPUT in[2] = {};
     WORD sc = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     DWORD ext = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
     in[0].type = in[1].type = INPUT_KEYBOARD;
-    in[0].ki.wVk = in[1].ki.wVk = static_cast<WORD>(vk);
     in[0].ki.wScan = in[1].ki.wScan = sc;
+    if (scanMode && sc != 0) {
+        ext |= KEYEVENTF_SCANCODE;  // wVk stays 0
+    } else {
+        in[0].ki.wVk = in[1].ki.wVk = static_cast<WORD>(vk);
+    }
     in[0].ki.dwFlags = ext;
     in[1].ki.dwFlags = ext | KEYEVENTF_KEYUP;
     SendInput(2, in, sizeof(INPUT));
 }
 
+// Workers sleep on this condition variable and are woken whenever something they care about changes:
+// a group starts/stops/is enabled or disabled, its interval is edited, or the app quits. That makes Stop
+// and Exit immediate even with very long intervals, and costs nothing while idle (no polling).
+std::mutex g_wakeMutex;
+std::condition_variable g_wakeCv;
+
+void WakeWorkers() {
+    { std::lock_guard<std::mutex> lk(g_wakeMutex); }  // pairs the state change with the waiters' predicate check
+    g_wakeCv.notify_all();
+}
+
 void Worker(int g) {
     using clk = std::chrono::steady_clock;
     Group& grp = g_groups[g];
-    auto next = clk::now();
+    auto active = [&] { return grp.enabled.load() && grp.running.load(); };
     while (!g_quit) {
-        if (!(grp.enabled && grp.running)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            next = clk::now();
-            continue;
+        {
+            std::unique_lock<std::mutex> lk(g_wakeMutex);
+            g_wakeCv.wait(lk, [&] { return g_quit.load() || active(); });
         }
-        if (g == G_MOUSE) MouseAction(grp.key);
-        else KeyAction(grp.key);
-        next += std::chrono::milliseconds(grp.interval.load());
-        auto now = clk::now();
-        if (next < now) next = now;  // don't burst to catch up
-        std::this_thread::sleep_until(next);
+        auto tick = clk::now();  // when the current click was scheduled for
+        while (!g_quit && active()) {
+            if (g == G_MOUSE) MouseAction(grp.key);
+            else KeyAction(grp.key, grp.inputMode == 1);
+            // Wait for the next tick on a fixed schedule (no drift), but wake early on stop, quit or an interval edit.
+            int iv = grp.interval.load();
+            auto target = tick + std::chrono::milliseconds(iv);
+            for (;;) {
+                std::unique_lock<std::mutex> lk(g_wakeMutex);
+                bool interrupted = g_wakeCv.wait_until(lk, target, [&] {
+                    return g_quit.load() || !active() || grp.interval.load() != iv;
+                });
+                if (!interrupted || g_quit || !active()) break;  // timeout = click again; otherwise leave the loop
+                iv = grp.interval.load();                         // interval edited: re-aim from the last tick
+                target = tick + std::chrono::milliseconds(iv);
+            }
+            tick = target;
+            auto now = clk::now();
+            if (tick < now) tick = now;  // never burst to catch up
+        }
     }
 }
 
@@ -159,6 +197,45 @@ bool IsElevated() {
 // Icon embedded from app.rc (resource id 1), loaded at the requested size.
 HICON AppIcon(int size) {
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+}
+
+// Magenta copy of an icon, used for the running tray state (so no second image is needed).
+// The gray part of every pixel (min of r/g/b: black, white, shades) is kept; the colored part,
+// i.e. the teal accent, is turned into magenta by moving its green energy into red and blue.
+HICON MakeMagentaIcon(HICON src, DWORD accentPercent) {
+    ICONINFO ii{};
+    if (!GetIconInfo(src, &ii)) return nullptr;
+    BITMAP bm{};
+    GetObjectW(ii.hbmColor, sizeof(bm), &bm);
+    const int w = bm.bmWidth, h = bm.bmHeight;
+    std::vector<DWORD> px(static_cast<size_t>(w) * h);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = GetDC(nullptr);
+    HICON out = nullptr;
+    if (GetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS) == h) {
+        for (auto& p : px) {
+            DWORD a = p >> 24, r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            DWORD base = r < g ? (r < b ? r : b) : (g < b ? g : b);  // gray part
+            DWORD accent = g > base ? g - base : 0;                  // green part of the teal
+            accent = accent * accentPercent / 100;
+            DWORD nr = base + accent, nb = base + accent;
+            if (nr > 255) nr = 255;
+            if (nb > 255) nb = 255;
+            p = (a << 24) | (nr << 16) | (base << 8) | nb;
+        }
+        SetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
+        out = CreateIconIndirect(&ii);
+    }
+    ReleaseDC(nullptr, dc);
+    DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return out;
 }
 
 std::wstring VersionW() {
@@ -436,17 +513,26 @@ void LoadSettings() {
         bool mouse = g == G_MOUSE;
         grp.enabled = GetPrivateProfileIntW(grp.section, L"enabled", mouse ? 1 : 0, ini) != 0;
         grp.hotkey = GetPrivateProfileIntW(grp.section, L"hotkey", mouse ? VK_F6 : VK_F7, ini);
-        grp.key = GetPrivateProfileIntW(grp.section, L"key", mouse ? 0 : 'A', ini);
+        grp.stopKey = GetPrivateProfileIntW(grp.section, L"stopkey", grp.hotkey, ini);  // default: same key toggles
+        grp.key = GetPrivateProfileIntW(grp.section, L"key", mouse ? 0 : VK_SPACE, ini);
         grp.interval = GetPrivateProfileIntW(grp.section, L"interval", 100, ini);
+        grp.inputMode = GetPrivateProfileIntW(grp.section, L"input", 0, ini) == 1 ? 1 : 0;
         if (grp.interval < 1 || grp.interval > 3600000) grp.interval = 100;
         if (mouse && (grp.key < 0 || grp.key > 6)) grp.key = 0;
-        if (!mouse && (grp.key < 1 || grp.key > 254)) grp.key = 'A';
+        if (!mouse && (grp.key < 1 || grp.key > 254)) grp.key = VK_SPACE;
         if (grp.hotkey < 1 || grp.hotkey > 254) grp.hotkey = mouse ? VK_F6 : VK_F7;
+        if (grp.stopKey < 1 || grp.stopKey > 254) grp.stopKey = grp.hotkey.load();
     }
-    // Hotkeys must be distinct and must not equal the keyboard output key.
-    if (g_groups[0].hotkey == g_groups[1].hotkey) g_groups[1].hotkey = (g_groups[0].hotkey == VK_F7) ? VK_F8 : VK_F7;
-    if (g_groups[G_KEYBOARD].key == g_groups[0].hotkey || g_groups[G_KEYBOARD].key == g_groups[1].hotkey)
-        g_groups[G_KEYBOARD].key = 'A';
+    // Hotkeys must not be shared between the groups and must not equal the keyboard output key.
+    Group& m = g_groups[0];
+    Group& k = g_groups[1];
+    if (k.hotkey == m.hotkey || k.hotkey == m.stopKey || k.stopKey == m.hotkey || k.stopKey == m.stopKey) {
+        int pick = VK_F7;
+        while (pick == m.hotkey || pick == m.stopKey) ++pick;
+        k.hotkey = k.stopKey = pick;
+    }
+    for (auto& x : g_groups)
+        if (k.key == x.hotkey || k.key == x.stopKey) k.key = VK_SPACE;
 }
 
 void SaveSettings() {
@@ -459,8 +545,10 @@ void SaveSettings() {
         };
         put(L"enabled", grp.enabled ? 1 : 0);
         put(L"hotkey", grp.hotkey);
+        put(L"stopkey", grp.stopKey);
         put(L"key", grp.key);
         put(L"interval", grp.interval);
+        put(L"input", grp.inputMode);
     }
 }
 
@@ -508,18 +596,23 @@ void RemoveSettings() {
 }
 
 // ---------- hotkeys ----------
+// Hotkey ids: group * 2 + 1 = Start (or toggle, when Start == Stop), group * 2 + 2 = Stop.
 void RegisterHotkeys() {
     for (int g = 0; g < 2; ++g) {
         Group& grp = g_groups[g];
-        UnregisterHotKey(g_hwnd, g + 1);
+        UnregisterHotKey(g_hwnd, g * 2 + 1);
+        UnregisterHotKey(g_hwnd, g * 2 + 2);
         grp.hotkeyOk = false;
-        if (grp.enabled && !g_capWnd)
-            grp.hotkeyOk = RegisterHotKey(g_hwnd, g + 1, MOD_NOREPEAT, grp.hotkey) != 0;
+        if (grp.enabled && !g_capWnd) {
+            bool ok = RegisterHotKey(g_hwnd, g * 2 + 1, MOD_NOREPEAT, grp.hotkey) != 0;
+            if (grp.stopKey != grp.hotkey) ok = RegisterHotKey(g_hwnd, g * 2 + 2, MOD_NOREPEAT, grp.stopKey) != 0 && ok;
+            grp.hotkeyOk = ok;
+        }
     }
 }
 
 void UnregisterHotkeys() {
-    for (int g = 0; g < 2; ++g) UnregisterHotKey(g_hwnd, g + 1);
+    for (int id = 1; id <= 4; ++id) UnregisterHotKey(g_hwnd, id);
 }
 
 // ---------- key capture ----------
@@ -527,6 +620,7 @@ void RefreshCaptureTexts() {
     for (int g = 0; g < 2; ++g) {
         Group& grp = g_groups[g];
         if (grp.hHotkey != g_capWnd) SetWindowTextW(grp.hHotkey, KeyName(grp.hotkey).c_str());
+        if (grp.hStop != g_capWnd) SetWindowTextW(grp.hStop, KeyName(grp.stopKey).c_str());
         if (g == G_KEYBOARD && grp.hKey != g_capWnd) SetWindowTextW(grp.hKey, KeyName(grp.key).c_str());
     }
 }
@@ -551,13 +645,25 @@ void FinishCapture(HWND h, int vk) {
     int g = (id - 100) / 10, off = (id - 100) % 10;
     Group& grp = g_groups[g];
     if (vk != VK_ESCAPE) {
-        if (off == OFF_HOTKEY) {
+        Group& other = g_groups[1 - g];
+        if (off == OFF_HOTKEY || off == OFF_STOP) {
+            // Start and Stop of one group may be the same key; everything else must stay distinct.
             if (IsModifierVk(vk)) Notice(L"Hotkey cannot be a modifier key (Shift/Ctrl/Alt/Win)");
-            else if (vk == g_groups[1 - g].hotkey) Notice(L"Hotkey conflicts with the other group");
+            else if (vk == other.hotkey || vk == other.stopKey) Notice(L"Hotkey conflicts with the other group");
             else if (vk == g_groups[G_KEYBOARD].key) Notice(L"Hotkey cannot be the same as the keyboard key");
-            else { grp.hotkey = vk; SaveSettings(); }
+            else if (off == OFF_HOTKEY) {
+                bool linked = grp.hotkey == grp.stopKey;  // one key toggles: keep it that way
+                grp.hotkey = vk;
+                if (linked) grp.stopKey = vk;
+                SaveSettings();
+            } else {
+                grp.stopKey = vk;
+                SaveSettings();
+            }
         } else if (off == OFF_KEY) {
-            if (vk == g_groups[0].hotkey || vk == g_groups[1].hotkey) Notice(L"That key is already used as a hotkey");
+            bool isHotkey = false;
+            for (auto& x : g_groups) isHotkey = isHotkey || vk == x.hotkey || vk == x.stopKey;
+            if (isHotkey) Notice(L"That key is already used as a hotkey");
             else { grp.key = vk; SaveSettings(); }
         }
     }
@@ -581,18 +687,44 @@ LRESULT CALLBACK CaptureProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD
 }
 
 // ---------- UI ----------
+// Per-group state sits on the group's title line, colored: Running flashing magenta, Ready green,
+// Disabled red, Hotkey unavailable red. The bottom line is only for short notices.
+void SetGroupState(Group& grp, const wchar_t* text, COLORREF color) {
+    if (grp.stateText == text && grp.stateColor == color) return;
+    grp.stateText = text;
+    grp.stateColor = color;
+    HDC dc = GetDC(grp.hState);
+    HGDIOBJ old = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(grp.hState, WM_GETFONT, 0, 0)));
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text, static_cast<int>(wcslen(text)), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(grp.hState, dc);
+    int w = sz.cx + 10;
+    SetWindowTextW(grp.hState, text);
+    MoveWindow(grp.hState, 300 - w, grp.top - 3, w, 20, TRUE);
+    InvalidateRect(grp.hBox, nullptr, TRUE);  // repaint the border where the label used to be
+    InvalidateRect(grp.hState, nullptr, TRUE);
+}
+
 void UpdateStatus() {
-    std::wstring s;
-    if (GetTickCount64() < g_noticeUntil) {
-        s = g_notice;
-    } else {
-        auto st = [](const Group& g) -> const wchar_t* {
-            if (!g.enabled) return L"Disabled";
-            if (!g.hotkeyOk && !g_capWnd) return L"Hotkey unavailable";
-            return g.running ? L"Running" : L"Stopped";
-        };
-        s = std::wstring(L"Mouse: ") + st(g_groups[0]) + L"    Keyboard: " + st(g_groups[1]);
+    for (auto& grp : g_groups) {
+        if (!grp.enabled) SetGroupState(grp, L"Disabled", RGB(200, 0, 0));
+        else if (!grp.hotkeyOk && !g_capWnd) SetGroupState(grp, L"Hotkey unavailable", RGB(200, 0, 0));
+        else if (grp.running) SetGroupState(grp, L"Running", ((GetTickCount64() / 500) & 1) ? RGB(185, 0, 185) : RGB(230, 0, 230));  // flashes like the tray icon
+        else SetGroupState(grp, L"Ready", RGB(0, 128, 64));
     }
+    // Tray icon follows the state: magenta while any group is running, original colors otherwise.
+    bool anyRunning = false;
+    for (auto& grp : g_groups) anyRunning = anyRunning || (grp.enabled && grp.running);
+    int frame = !anyRunning ? 0 : ((GetTickCount64() / 500) & 1) ? 2 : 1;  // flashes every 0.5 s while running
+    if (frame != g_trayFrame) {
+        g_trayFrame = frame;
+        g_nid.hIcon = (frame == 1 && g_iconOn) ? g_iconOn : (frame == 2 && g_iconDim) ? g_iconDim : g_iconOff;
+        wcscpy_s(g_nid.szTip, anyRunning ? L"Auto Clicker (running)" : L"Auto Clicker");
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    }
+
+    std::wstring s = GetTickCount64() < g_noticeUntil ? g_notice : L"";
     wchar_t cur[160];
     GetWindowTextW(g_status, cur, 160);
     if (s != cur) SetWindowTextW(g_status, s.c_str());
@@ -656,12 +788,16 @@ void OnCommand(WPARAM wp) {
         if (code == BN_CLICKED) {
             grp.enabled = SendMessageW(grp.hEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
             if (!grp.enabled) grp.running = false;
+            WakeWorkers();
             RegisterHotkeys();
             SaveSettings();
         }
         break;
     case OFF_HOTKEY:
         if (code == BN_CLICKED) BeginCapture(grp.hHotkey);
+        break;
+    case OFF_STOP:
+        if (code == BN_CLICKED) BeginCapture(grp.hStop);
         break;
     case OFF_KEY:
         if (g == G_KEYBOARD) {
@@ -671,12 +807,18 @@ void OnCommand(WPARAM wp) {
             SaveSettings();
         }
         break;
+    case OFF_MODE:
+        if (code == CBN_SELCHANGE) {
+            grp.inputMode = static_cast<int>(SendMessageW(grp.hMode, CB_GETCURSEL, 0, 0));
+            SaveSettings();
+        }
+        break;
     case OFF_INTERVAL:
         if (code == EN_CHANGE) {
             wchar_t buf[32];
             GetWindowTextW(grp.hInterval, buf, 32);
             int v = _wtoi(buf);
-            if (v >= 1 && v <= 3600000) { grp.interval = v; SaveSettings(); }
+            if (v >= 1 && v <= 3600000) { grp.interval = v; WakeWorkers(); SaveSettings(); }
         }
         break;
     }
@@ -685,16 +827,23 @@ void OnCommand(WPARAM wp) {
 void CreateGroupUi(int g, int top, HFONT font) {
     Group& grp = g_groups[g];
     int base = GroupBase(g);
-    // WS_CLIPSIBLINGS keeps the group box from painting its border over the Enable checkbox,
-    // which sits on the title line at the right edge.
-    MakeChild(L"BUTTON", g == G_MOUSE ? L"Mouse" : L"Keyboard", BS_GROUPBOX | WS_CLIPSIBLINGS, 10, top, 300, 114, -1, font);
-    grp.hEnable = MakeChild(L"BUTTON", L"Enable", BS_AUTOCHECKBOX | WS_TABSTOP, 232, top - 3, 68, 20, base + OFF_ENABLE, font);
+    // The group has no caption of its own: the "Enable ..." checkbox is the title. WS_CLIPSIBLINGS keeps the
+    // group box from painting its border over the checkbox, which sits on the top border line.
+    grp.top = top;
+    grp.hBox = MakeChild(L"BUTTON", L"", BS_GROUPBOX | WS_CLIPSIBLINGS, 10, top, 300, 114, -1, font);
+    grp.hEnable = MakeChild(L"BUTTON", g == G_MOUSE ? L"Enable Mouse" : L"Enable Keyboard", BS_AUTOCHECKBOX | WS_TABSTOP,
+                            20, top - 3, 150, 20, base + OFF_ENABLE, font);
+    // Right end of the title line; resized to fit its text so the border stays visible elsewhere.
+    grp.hState = MakeChild(L"STATIC", L"", SS_RIGHT | SS_CENTERIMAGE, 230, top - 3, 70, 20, -1, font);
     SendMessageW(grp.hEnable, BM_SETCHECK, grp.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    MakeChild(L"STATIC", L"Hotkey:", SS_LEFT, 22, top + 27, 80, 20, -1, font);
-    grp.hHotkey = MakeChild(L"BUTTON", KeyName(grp.hotkey).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 22, 190, 26,
+    MakeChild(L"STATIC", L"Start/Stop Key:", SS_LEFT, 22, top + 27, 88, 20, -1, font);
+    grp.hHotkey = MakeChild(L"BUTTON", KeyName(grp.hotkey).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 22, 93, 26,
                             base + OFF_HOTKEY, font);
     SetWindowSubclass(grp.hHotkey, CaptureProc, 1, 0);
+    grp.hStop = MakeChild(L"BUTTON", KeyName(grp.stopKey).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 207, top + 22, 93, 26,
+                          base + OFF_STOP, font);
+    SetWindowSubclass(grp.hStop, CaptureProc, 3, 0);
 
     MakeChild(L"STATIC", g == G_MOUSE ? L"Mouse button:" : L"Keyboard key:", SS_LEFT, 22, top + 59, 85, 20, -1, font);
     if (g == G_MOUSE) {
@@ -702,9 +851,14 @@ void CreateGroupUi(int g, int top, HFONT font) {
         for (auto* a : kMouseActions) SendMessageW(grp.hKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(a));
         SendMessageW(grp.hKey, CB_SETCURSEL, grp.key, 0);
     } else {
-        grp.hKey = MakeChild(L"BUTTON", KeyName(grp.key).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 53, 190, 26,
+        grp.hKey = MakeChild(L"BUTTON", KeyName(grp.key).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 53, 100, 26,
                              base + OFF_KEY, font);
         SetWindowSubclass(grp.hKey, CaptureProc, 2, 0);
+        // How the key is sent: virtual key (default) or hardware scan code.
+        grp.hMode = MakeChild(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 216, top + 55, 84, 200, base + OFF_MODE, font);
+        SendMessageW(grp.hMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Standard"));
+        SendMessageW(grp.hMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Scan code"));
+        SendMessageW(grp.hMode, CB_SETCURSEL, grp.inputMode, 0);
     }
 
     MakeChild(L"STATIC", L"Interval (ms):", SS_LEFT, 22, top + 86, 85, 20, -1, font);
@@ -718,21 +872,22 @@ void OnCreate(HWND hwnd) {
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
     static HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
 
-    CreateGroupUi(G_MOUSE, 8, font);
-    CreateGroupUi(G_KEYBOARD, 132, font);
+    bool elevated = IsElevated();
+    MakeChild(L"STATIC", elevated ? L"Admin: On" : L"Admin: Off", SS_LEFT, 12, 14, 75, 20, -1, font);
+    HWND btn = MakeChild(L"BUTTON", L"Re-run as Admin", BS_PUSHBUTTON | WS_TABSTOP, 167, 8, 143, 26, ID_BTN_ADMIN, font);
+    if (elevated) EnableWindow(btn, FALSE);
 
-    g_status = MakeChild(L"STATIC", L"", SS_LEFT, 12, 257, 298, 20, -1, font);
+    CreateGroupUi(G_MOUSE, 44, font);
+    CreateGroupUi(G_KEYBOARD, 168, font);
 
-    g_chkSound = MakeChild(L"BUTTON", L"Sound", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 283, 62, 22, ID_CHK_SOUND, font);
+    g_status = MakeChild(L"STATIC", L"", SS_LEFT, 12, 293, 298, 20, -1, font);
+
+    g_chkSound = MakeChild(L"BUTTON", L"Sound", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 319, 62, 22, ID_CHK_SOUND, font);
     SendMessageW(g_chkSound, BM_SETCHECK, g_sound ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkPortable = MakeChild(L"BUTTON", L"Keep settings next to the exe", BS_AUTOCHECKBOX | WS_TABSTOP, 84, 283, 226, 22,
+    g_chkPortable = MakeChild(L"BUTTON", L"Keep settings next to the exe", BS_AUTOCHECKBOX | WS_TABSTOP, 84, 319, 226, 22,
                               ID_CHK_PORTABLE, font);
     SendMessageW(g_chkPortable, BM_SETCHECK, IsPortable() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    bool elevated = IsElevated();
-    MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 319, 75, 20, -1, font);
-    HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 90, 313, 220, 28, ID_BTN_ADMIN, font);
-    if (elevated) EnableWindow(btn, FALSE);
 
     g_btnUpdate = MakeChild(L"BUTTON", L"Check Update", BS_PUSHBUTTON | WS_TABSTOP, 12, 353, 143, 26, ID_BTN_UPDATE, font);
     MakeChild(L"BUTTON", L"Remove settings...", BS_PUSHBUTTON | WS_TABSTOP, 167, 353, 143, 26, ID_BTN_REMOVE, font);
@@ -744,7 +899,10 @@ void OnCreate(HWND hwnd) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = AppIcon(GetSystemMetrics(SM_CXSMICON));
+    g_iconOff = AppIcon(GetSystemMetrics(SM_CXSMICON));
+    g_iconOn = MakeMagentaIcon(g_iconOff, 100);
+    g_iconDim = MakeMagentaIcon(g_iconOff, 80);
+    g_nid.hIcon = g_iconOff;  // starts idle
     wcscpy_s(g_nid.szTip, L"Auto Clicker");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 
@@ -764,12 +922,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case DM_GETDEFID:
         return MAKELONG(IDOK, DC_HASDEFID);
     case WM_HOTKEY:
-        if (wp >= 1 && wp <= 2) {
-            Group& grp = g_groups[wp - 1];
+        if (wp >= 1 && wp <= 4) {
+            int g = static_cast<int>(wp - 1) / 2;
+            bool stopId = (wp - 1) % 2 == 1;
+            Group& grp = g_groups[g];
             if (grp.enabled) {
-                bool now = !grp.running.load();
-                grp.running = now;
-                RequestTone(static_cast<int>(wp - 1), now);
+                bool running = grp.running.load();
+                bool toggle = grp.hotkey == grp.stopKey;
+                bool now = toggle ? !running : !stopId;  // toggle key flips; Start only starts; Stop only stops
+                if (now != running) {
+                    grp.running = now;
+                    WakeWorkers();
+                    RequestTone(g, now);
+                }
             }
         }
         return 0;
@@ -778,6 +943,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnUpdateDone(wp, *tag);
         return 0;
     }
+    case WM_CTLCOLORSTATIC:
+        for (auto& grp : g_groups) {
+            if (reinterpret_cast<HWND>(lp) == grp.hState) {
+                HDC dc = reinterpret_cast<HDC>(wp);
+                SetTextColor(dc, grp.stateColor);
+                SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
+                SetBkMode(dc, OPAQUE);  // opaque so it hides the border line behind it
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+            }
+        }
+        break;
     case WM_TIMER:
         UpdateStatus();
         return 0;
@@ -804,9 +980,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         g_quit = true;
+        WakeWorkers();
         KillTimer(hwnd, ID_TIMER_STATUS);
         UnregisterHotkeys();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        if (g_iconOff) DestroyIcon(g_iconOff);
+        if (g_iconOn) DestroyIcon(g_iconOn);
+        if (g_iconDim) DestroyIcon(g_iconDim);
         PostQuitMessage(0);
         return 0;
     }
@@ -869,6 +1049,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         }
     }
     g_quit = true;
+    WakeWorkers();
     g_sndCv.notify_all();
     for (auto& w : workers) w.join();
     sound.join();
