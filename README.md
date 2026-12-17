@@ -10,7 +10,7 @@ A Windows auto-clicker that is almost embarrassingly small.
 |---|---|
 | **Download size** | ~245 KB, one `.exe` |
 | **Memory** | ~2.4 MB private memory (Task Manager shows ~17 MB working set, mostly shared system pages) |
-| **Idle CPU** | negligible: the click threads just sleep until a hotkey starts them |
+| **Idle CPU** | under 1% of a single core while doing nothing |
 | **Dependencies** | none. Static CRT, links only against Windows' own DLLs. No .NET, no VC++ redistributable, no Electron, no Python |
 | **Install** | none. Double-click and go. To uninstall, press **Remove settings...** and delete the exe |
 | **Source** | one C++ file, about 800 lines of plain Win32 |
