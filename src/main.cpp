@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <mmsystem.h>
 #include <timeapi.h>
 #include <winhttp.h>
 
@@ -10,8 +11,10 @@
 #include <memory>
 #include <mutex>
 #include <chrono>
+#include <cmath>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "version.h"
 
@@ -23,10 +26,14 @@ constexpr int ID_BTN_ADMIN = 900;
 constexpr int ID_TRAY_SHOW = 901;
 constexpr int ID_TRAY_EXIT = 902;
 constexpr int ID_BTN_UPDATE = 903;
-constexpr int ID_BTN_WEBSITE = 904;
+constexpr int ID_BTN_ABOUT = 904;
 constexpr int ID_CHK_SOUND = 905;
+constexpr int ID_BTN_REMOVE = 906;
+constexpr int ID_CHK_PORTABLE = 907;
 constexpr UINT WM_UPDATE_DONE = WM_APP + 2;
 constexpr const wchar_t* kWebsiteUrl = L"https://ez2run.com";
+constexpr const wchar_t* kRepoUrl = L"https://github.com/zhouyi311/mouse-clicker";
+constexpr const wchar_t* kMutexName = L"Local\\AutoClicker.SingleInstance";
 constexpr const wchar_t* kReleasesUrl = L"https://github.com/zhouyi311/mouse-clicker/releases/latest";
 constexpr UINT_PTR ID_TIMER_STATUS = 1;
 constexpr UINT WM_TRAY = WM_APP + 1;
@@ -54,9 +61,13 @@ std::atomic<bool> g_sound{true};
 
 const wchar_t* kMouseActions[] = {L"Left button", L"Right button", L"Middle button", L"Side button 1", L"Side button 2", L"Wheel up", L"Wheel down"};
 
-HWND g_hwnd = nullptr, g_status = nullptr, g_btnUpdate = nullptr, g_chkSound = nullptr;
+HWND g_hwnd = nullptr, g_status = nullptr, g_btnUpdate = nullptr, g_chkSound = nullptr, g_chkPortable = nullptr;
 bool g_loading = true;
 std::wstring g_iniPath;
+bool g_noSave = false;     // set by "Remove settings": nothing may be written any more
+HANDLE g_mutex = nullptr;  // single-instance guard
+enum class UpdUi { Idle, Checking, Latest, None, Failed, Available };
+UpdUi g_updUi = UpdUi::Idle;
 NOTIFYICONDATAW g_nid{};
 HWND g_capWnd = nullptr;  // control currently capturing a key, if any
 std::wstring g_notice;
@@ -150,6 +161,10 @@ HICON AppIcon(int size) {
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
 }
 
+std::wstring VersionW() {
+    return std::to_wstring(APP_VER_MAJOR) + L"." + std::to_wstring(APP_VER_MINOR) + L"." + std::to_wstring(APP_VER_PATCH);
+}
+
 std::wstring KeyName(int vk) {
     LONG lp = static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) << 16;
     if (IsExtendedKey(vk)) lp |= 1 << 24;
@@ -165,8 +180,10 @@ bool IsModifierVk(int vk) {
 }
 
 // ---------- start/stop beeps ----------
-// Start = "1 2" (rising), stop = "2 1" (falling); the keyboard group is one octave higher.
-// A single audio thread plays the newest request, so mashing the hotkey never queues up.
+// Mouse group: start = "1 2" (rising), stop = "2 1" (falling).
+// Keyboard group: one octave higher and three notes, start = "1 2 3", stop = "3 2 1", so it stands out.
+// The notes are synthesized into ONE continuous waveform (phase carries over, so no gap and no click)
+// and played in a single call. A single audio thread plays the newest request, so mashing never queues up.
 std::mutex g_sndMutex;
 std::condition_variable g_sndCv;
 int g_sndRequest = -1;  // group * 2 + (start ? 1 : 0), or -1 for none
@@ -180,9 +197,54 @@ void RequestTone(int group, bool start) {
     g_sndCv.notify_one();
 }
 
+// In-memory 16-bit mono WAV: the given notes played back to back.
+std::vector<unsigned char> MakeNoteWav(const std::vector<double>& notes) {
+    constexpr int kRate = 44100;
+    constexpr int kNoteMs = 45;
+    constexpr int kFadeMs = 4;
+    const int perNote = kRate * kNoteMs / 1000;
+    const int total = perNote * static_cast<int>(notes.size());
+    const int fade = kRate * kFadeMs / 1000;
+    std::vector<short> pcm(total);
+    double phase = 0;
+    for (int i = 0; i < total; ++i) {
+        double f = notes[i / perNote];
+        phase += 2.0 * 3.14159265358979323846 * f / kRate;
+        double env = 1.0;
+        if (i < fade) env = static_cast<double>(i) / fade;
+        else if (i >= total - fade) env = static_cast<double>(total - 1 - i) / fade;
+        pcm[i] = static_cast<short>(std::sin(phase) * env * 0.35 * 32767);
+    }
+    std::vector<unsigned char> wav(44 + pcm.size() * 2);
+    auto put32 = [&](size_t at, unsigned v) { for (int k = 0; k < 4; ++k) wav[at + k] = static_cast<unsigned char>(v >> (8 * k)); };
+    auto put16 = [&](size_t at, unsigned v) { for (int k = 0; k < 2; ++k) wav[at + k] = static_cast<unsigned char>(v >> (8 * k)); };
+    memcpy(&wav[0], "RIFF", 4);
+    put32(4, static_cast<unsigned>(36 + pcm.size() * 2));
+    memcpy(&wav[8], "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);  // PCM
+    put16(22, 1);  // mono
+    put32(24, kRate);
+    put32(28, kRate * 2);
+    put16(32, 2);
+    put16(34, 16);
+    memcpy(&wav[36], "data", 4);
+    put32(40, static_cast<unsigned>(pcm.size() * 2));
+    memcpy(&wav[44], pcm.data(), pcm.size() * 2);
+    return wav;
+}
+
 void SoundWorker() {
-    constexpr int kHz[2] = {523, 587};  // C5, D5
-    constexpr DWORD kMs = 60;
+    constexpr double kC5 = 523.25, kD5 = 587.33, kE5 = 659.25;
+    std::vector<unsigned char> wav[4];  // index = group * 2 + (start ? 1 : 0)
+    {
+        std::vector<double> up = {kC5, kD5}, down = {kD5, kC5};
+        wav[G_MOUSE * 2 + 1] = MakeNoteWav(up);
+        wav[G_MOUSE * 2] = MakeNoteWav(down);
+        std::vector<double> kup = {kC5 * 2, kD5 * 2, kE5 * 2}, kdown = {kE5 * 2, kD5 * 2, kC5 * 2};
+        wav[G_KEYBOARD * 2 + 1] = MakeNoteWav(kup);
+        wav[G_KEYBOARD * 2] = MakeNoteWav(kdown);
+    }
     std::unique_lock<std::mutex> lk(g_sndMutex);
     while (true) {
         g_sndCv.wait(lk, [] { return g_quit.load() || g_sndRequest >= 0; });
@@ -190,11 +252,7 @@ void SoundWorker() {
         int req = g_sndRequest;
         g_sndRequest = -1;
         lk.unlock();
-        int group = req / 2;
-        bool start = (req % 2) != 0;
-        int mul = group == G_KEYBOARD ? 2 : 1;
-        Beep(kHz[start ? 0 : 1] * mul, kMs);
-        Beep(kHz[start ? 1 : 0] * mul, kMs);
+        PlaySoundW(reinterpret_cast<LPCWSTR>(wav[req].data()), nullptr, SND_MEMORY | SND_SYNC | SND_NODEFAULT);
         lk.lock();
     }
 }
@@ -277,36 +335,99 @@ void CheckUpdateThread(HWND hwnd) {
 }
 
 void StartUpdateCheck() {
+    g_updUi = UpdUi::Checking;
     EnableWindow(g_btnUpdate, FALSE);
     SetWindowTextW(g_btnUpdate, L"Checking...");
     std::thread(CheckUpdateThread, g_hwnd).detach();
 }
 
-void OnUpdateDone(WPARAM result, std::wstring tag) {
+// The result is shown on the button itself: "Up to date", "No release yet", "Check failed"
+// (click to retry) or "Download X" (click to open the release page).
+void OnUpdateDone(WPARAM result, const std::wstring& tag) {
     EnableWindow(g_btnUpdate, TRUE);
-    SetWindowTextW(g_btnUpdate, L"Check Update");
     switch (result) {
     case UPD_LATEST:
-        MessageBoxW(g_hwnd, (L"You are up to date (version " + std::to_wstring(APP_VER_MAJOR) + L"." +
-                             std::to_wstring(APP_VER_MINOR) + L"." + std::to_wstring(APP_VER_PATCH) + L").").c_str(),
-                    L"Check Update", MB_OK | MB_ICONINFORMATION);
+        g_updUi = UpdUi::Latest;
+        SetWindowTextW(g_btnUpdate, L"Up to date");
         break;
-    case UPD_AVAILABLE:
-        if (MessageBoxW(g_hwnd, (L"A new version (" + tag + L") is available.\n\nOpen the download page?").c_str(),
-                        L"Check Update", MB_YESNO | MB_ICONINFORMATION) == IDYES)
-            ShellExecuteW(g_hwnd, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    case UPD_AVAILABLE: {
+        g_updUi = UpdUi::Available;
+        std::wstring v = tag.substr(0, 24);
+        if (!v.empty() && (v[0] == L'v' || v[0] == L'V')) v.erase(0, 1);
+        SetWindowTextW(g_btnUpdate, (L"Download " + v).c_str());
         break;
+    }
     case UPD_NONE:
-        MessageBoxW(g_hwnd, L"No release has been published yet.", L"Check Update", MB_OK | MB_ICONINFORMATION);
+        g_updUi = UpdUi::None;
+        SetWindowTextW(g_btnUpdate, L"No release yet");
         break;
     default:
-        MessageBoxW(g_hwnd, L"Could not check for updates.\nPlease check your internet connection and try again.",
-                    L"Check Update", MB_OK | MB_ICONWARNING);
+        g_updUi = UpdUi::Failed;
+        SetWindowTextW(g_btnUpdate, L"Check failed");
         break;
     }
 }
 
+void OnUpdateClick() {
+    if (g_updUi == UpdUi::Checking) return;
+    if (g_updUi == UpdUi::Available) {
+        ShellExecuteW(g_hwnd, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    StartUpdateCheck();
+}
+
+// ---------- about ----------
+HRESULT CALLBACK AboutCallback(HWND h, UINT msg, WPARAM, LPARAM lp, LONG_PTR) {
+    if (msg == TDN_CREATED) {
+        static HICON small = AppIcon(GetSystemMetrics(SM_CXSMICON));
+        SendMessageW(h, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+    } else if (msg == TDN_HYPERLINK_CLICKED) {
+        ShellExecuteW(h, L"open", reinterpret_cast<const wchar_t*>(lp), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    return S_OK;
+}
+
+void ShowAbout() {
+    std::wstring title = L"Auto Clicker " + VersionW();
+    std::wstring body = std::wstring(L"A tiny auto-clicker for mouse and keyboard.\n\n") + L"<a href=\"" + kWebsiteUrl +
+                        L"\">ez2run.com</a>      <a href=\"" + kRepoUrl + L"\">GitHub</a>";
+    TASKDIALOGCONFIG c{sizeof(c)};
+    c.hwndParent = g_hwnd;
+    c.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+    if (IsWindowVisible(g_hwnd)) c.dwFlags |= TDF_POSITION_RELATIVE_TO_WINDOW;
+    c.dwCommonButtons = TDCBF_OK_BUTTON;
+    c.pszWindowTitle = L"About";
+    c.pszMainInstruction = title.c_str();
+    c.pszContent = body.c_str();
+    c.pfCallback = AboutCallback;
+    TaskDialogIndirect(&c, nullptr, nullptr, nullptr);
+}
+
 // ---------- settings ----------
+// The INI lives next to the exe when one is already there ("portable"), otherwise in
+// %APPDATA%\\AutoClicker. The "Keep settings next to the exe" checkbox moves it between the two.
+std::wstring ExeDir() {
+    wchar_t p[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s(p, n);
+    return s.substr(0, s.find_last_of(L'\\') + 1);
+}
+std::wstring ExeIniPath() { return ExeDir() + L"mouse_clicker.ini"; }
+std::wstring AppDataDir() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    return std::wstring(buf) + L"\\AutoClicker\\";
+}
+std::wstring AppDataIniPath() {
+    std::wstring d = AppDataDir();
+    return d.empty() ? ExeIniPath() : d + L"mouse_clicker.ini";
+}
+bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool IsPortable() { return _wcsicmp(g_iniPath.c_str(), ExeIniPath().c_str()) == 0; }
+void ChooseIniPath() { g_iniPath = FileExists(ExeIniPath()) ? ExeIniPath() : AppDataIniPath(); }
+
 void LoadSettings() {
     const wchar_t* ini = g_iniPath.c_str();
     g_sound = GetPrivateProfileIntW(L"general", L"sound", 1, ini) != 0;
@@ -329,6 +450,8 @@ void LoadSettings() {
 }
 
 void SaveSettings() {
+    if (g_noSave) return;
+    if (!IsPortable()) CreateDirectoryW(AppDataDir().c_str(), nullptr);
     WritePrivateProfileStringW(L"general", L"sound", g_sound ? L"1" : L"0", g_iniPath.c_str());
     for (auto& grp : g_groups) {
         auto put = [&](const wchar_t* k, int v) {
@@ -339,6 +462,49 @@ void SaveSettings() {
         put(L"key", grp.key);
         put(L"interval", grp.interval);
     }
+}
+
+bool DirWritable(const std::wstring& dir) {
+    HANDLE h = CreateFileW((dir + L"mouse_clicker.tmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+void SetPortable(bool want) {
+    if (g_noSave || want == IsPortable()) return;
+    auto revert = [&](const wchar_t* why) {
+        MessageBoxW(g_hwnd, why, L"Auto Clicker", MB_OK | MB_ICONINFORMATION);
+        SendMessageW(g_chkPortable, BM_SETCHECK, want ? BST_UNCHECKED : BST_CHECKED, 0);
+    };
+    if (want && !DirWritable(ExeDir())) {
+        revert(L"The folder of the exe is not writable, so the settings stay in %APPDATA%.");
+        return;
+    }
+    std::wstring old = g_iniPath;
+    g_iniPath = want ? ExeIniPath() : AppDataIniPath();
+    SaveSettings();
+    if (!FileExists(g_iniPath)) {  // write failed: stay where we were
+        g_iniPath = old;
+        revert(L"Could not write the settings file.");
+        return;
+    }
+    DeleteFileW(old.c_str());
+    if (want) RemoveDirectoryW(AppDataDir().c_str());  // only succeeds when empty
+}
+
+void RemoveSettings() {
+    if (MessageBoxW(g_hwnd,
+                    L"Delete the saved settings and exit?\n\nThe next start uses the default settings. "
+                    L"To uninstall completely, delete the exe afterwards.",
+                    L"Auto Clicker", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+        return;
+    g_noSave = true;
+    DeleteFileW(ExeIniPath().c_str());
+    DeleteFileW(AppDataIniPath().c_str());
+    RemoveDirectoryW(AppDataDir().c_str());
+    DestroyWindow(g_hwnd);
 }
 
 // ---------- hotkeys ----------
@@ -449,10 +615,15 @@ void ShowMainWindow() {
 void RelaunchAsAdmin() {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
-    UnregisterHotkeys();  // let the new instance take the hotkeys
+    UnregisterHotkeys();  // let the new instance take the hotkeys...
+    if (g_mutex) { CloseHandle(g_mutex); g_mutex = nullptr; }  // ...and the single-instance slot
     auto r = reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"runas", path, nullptr, nullptr, SW_SHOWNORMAL));
-    if (r > 32) DestroyWindow(g_hwnd);
-    else RegisterHotkeys();  // user cancelled UAC or it failed
+    if (r > 32) {
+        DestroyWindow(g_hwnd);
+    } else {  // user cancelled UAC or it failed: take everything back
+        g_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+        RegisterHotkeys();
+    }
 }
 
 void OnCommand(WPARAM wp) {
@@ -466,8 +637,14 @@ void OnCommand(WPARAM wp) {
         }
         return;
     }
-    if (id == ID_BTN_UPDATE) { StartUpdateCheck(); return; }
-    if (id == ID_BTN_WEBSITE) { ShellExecuteW(g_hwnd, L"open", kWebsiteUrl, nullptr, nullptr, SW_SHOWNORMAL); return; }
+    if (id == ID_CHK_PORTABLE) {
+        if (code == BN_CLICKED) SetPortable(SendMessageW(g_chkPortable, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        return;
+    }
+    if (id == ID_BTN_UPDATE) { OnUpdateClick(); return; }
+    if (id == ID_BTN_REMOVE) { RemoveSettings(); return; }
+    if (id == ID_BTN_ABOUT) { ShowAbout(); return; }
+    if (id == IDOK || id == IDCANCEL) { ShowWindow(g_hwnd, SW_HIDE); return; }  // Enter / Esc: hide to tray
     if (id == ID_TRAY_SHOW) { ShowMainWindow(); return; }
     if (id == ID_TRAY_EXIT) { DestroyWindow(g_hwnd); return; }
     if (id < 100 || id >= 120) return;
@@ -508,29 +685,31 @@ void OnCommand(WPARAM wp) {
 void CreateGroupUi(int g, int top, HFONT font) {
     Group& grp = g_groups[g];
     int base = GroupBase(g);
-    MakeChild(L"BUTTON", g == G_MOUSE ? L"Mouse" : L"Keyboard", BS_GROUPBOX, 10, top, 300, 135, -1, font);
-    grp.hEnable = MakeChild(L"BUTTON", L"Enable", BS_AUTOCHECKBOX | WS_TABSTOP, 22, top + 20, 80, 22, base + OFF_ENABLE, font);
+    // WS_CLIPSIBLINGS keeps the group box from painting its border over the Enable checkbox,
+    // which sits on the title line at the right edge.
+    MakeChild(L"BUTTON", g == G_MOUSE ? L"Mouse" : L"Keyboard", BS_GROUPBOX | WS_CLIPSIBLINGS, 10, top, 300, 114, -1, font);
+    grp.hEnable = MakeChild(L"BUTTON", L"Enable", BS_AUTOCHECKBOX | WS_TABSTOP, 232, top - 3, 68, 20, base + OFF_ENABLE, font);
     SendMessageW(grp.hEnable, BM_SETCHECK, grp.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    MakeChild(L"STATIC", L"Hotkey:", SS_LEFT, 22, top + 53, 80, 20, -1, font);
-    grp.hHotkey = MakeChild(L"BUTTON", KeyName(grp.hotkey).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 48, 190, 26,
+    MakeChild(L"STATIC", L"Hotkey:", SS_LEFT, 22, top + 27, 80, 20, -1, font);
+    grp.hHotkey = MakeChild(L"BUTTON", KeyName(grp.hotkey).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 22, 190, 26,
                             base + OFF_HOTKEY, font);
     SetWindowSubclass(grp.hHotkey, CaptureProc, 1, 0);
 
-    MakeChild(L"STATIC", g == G_MOUSE ? L"Mouse button:" : L"Keyboard key:", SS_LEFT, 22, top + 85, 85, 20, -1, font);
+    MakeChild(L"STATIC", g == G_MOUSE ? L"Mouse button:" : L"Keyboard key:", SS_LEFT, 22, top + 59, 85, 20, -1, font);
     if (g == G_MOUSE) {
-        grp.hKey = MakeChild(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, top + 81, 190, 200, base + OFF_KEY, font);
+        grp.hKey = MakeChild(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, top + 55, 190, 200, base + OFF_KEY, font);
         for (auto* a : kMouseActions) SendMessageW(grp.hKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(a));
         SendMessageW(grp.hKey, CB_SETCURSEL, grp.key, 0);
     } else {
-        grp.hKey = MakeChild(L"BUTTON", KeyName(grp.key).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 79, 190, 26,
+        grp.hKey = MakeChild(L"BUTTON", KeyName(grp.key).c_str(), BS_PUSHBUTTON | WS_TABSTOP, 110, top + 53, 190, 26,
                              base + OFF_KEY, font);
         SetWindowSubclass(grp.hKey, CaptureProc, 2, 0);
     }
 
-    MakeChild(L"STATIC", L"Interval (ms):", SS_LEFT, 22, top + 112, 85, 20, -1, font);
+    MakeChild(L"STATIC", L"Interval (ms):", SS_LEFT, 22, top + 86, 85, 20, -1, font);
     grp.hInterval = MakeChild(L"EDIT", std::to_wstring(grp.interval.load()).c_str(), ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                              110, top + 108, 190, 22, base + OFF_INTERVAL, font, WS_EX_CLIENTEDGE);
+                              110, top + 82, 190, 22, base + OFF_INTERVAL, font, WS_EX_CLIENTEDGE);
 }
 
 void OnCreate(HWND hwnd) {
@@ -540,19 +719,25 @@ void OnCreate(HWND hwnd) {
     static HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
 
     CreateGroupUi(G_MOUSE, 8, font);
-    CreateGroupUi(G_KEYBOARD, 150, font);
+    CreateGroupUi(G_KEYBOARD, 132, font);
 
-    g_status = MakeChild(L"STATIC", L"", SS_LEFT, 12, 296, 298, 20, -1, font);
+    g_status = MakeChild(L"STATIC", L"", SS_LEFT, 12, 257, 298, 20, -1, font);
+
+    g_chkSound = MakeChild(L"BUTTON", L"Sound", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 283, 62, 22, ID_CHK_SOUND, font);
+    SendMessageW(g_chkSound, BM_SETCHECK, g_sound ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_chkPortable = MakeChild(L"BUTTON", L"Keep settings next to the exe", BS_AUTOCHECKBOX | WS_TABSTOP, 84, 283, 226, 22,
+                              ID_CHK_PORTABLE, font);
+    SendMessageW(g_chkPortable, BM_SETCHECK, IsPortable() ? BST_CHECKED : BST_UNCHECKED, 0);
 
     bool elevated = IsElevated();
-    MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 327, 68, 20, -1, font);
-    g_chkSound = MakeChild(L"BUTTON", L"Sound", BS_AUTOCHECKBOX | WS_TABSTOP, 82, 325, 60, 22, ID_CHK_SOUND, font);
-    SendMessageW(g_chkSound, BM_SETCHECK, g_sound ? BST_CHECKED : BST_UNCHECKED, 0);
-    HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 148, 321, 162, 28, ID_BTN_ADMIN, font);
+    MakeChild(L"STATIC", elevated ? L"Admin: Yes" : L"Admin: No", SS_LEFT, 12, 319, 75, 20, -1, font);
+    HWND btn = MakeChild(L"BUTTON", L"Get Administrator Rights", BS_PUSHBUTTON | WS_TABSTOP, 90, 313, 220, 28, ID_BTN_ADMIN, font);
     if (elevated) EnableWindow(btn, FALSE);
 
-    g_btnUpdate = MakeChild(L"BUTTON", L"Check Update", BS_PUSHBUTTON | WS_TABSTOP, 12, 357, 143, 26, ID_BTN_UPDATE, font);
-    MakeChild(L"BUTTON", L"Website", BS_PUSHBUTTON | WS_TABSTOP, 167, 357, 143, 26, ID_BTN_WEBSITE, font);
+    g_btnUpdate = MakeChild(L"BUTTON", L"Check Update", BS_PUSHBUTTON | WS_TABSTOP, 12, 353, 143, 26, ID_BTN_UPDATE, font);
+    MakeChild(L"BUTTON", L"Remove settings...", BS_PUSHBUTTON | WS_TABSTOP, 167, 353, 143, 26, ID_BTN_REMOVE, font);
+    MakeChild(L"BUTTON", L"About", BS_PUSHBUTTON | WS_TABSTOP, 12, 387, 143, 26, ID_BTN_ABOUT, font);
+    MakeChild(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 167, 387, 143, 26, IDOK, font);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
@@ -576,6 +761,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         OnCommand(wp);
         return 0;
+    case DM_GETDEFID:
+        return MAKELONG(IDOK, DC_HASDEFID);
     case WM_HOTKEY:
         if (wp >= 1 && wp <= 2) {
             Group& grp = g_groups[wp - 1];
@@ -629,10 +816,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    g_iniPath = exe;
-    g_iniPath = g_iniPath.substr(0, g_iniPath.find_last_of(L'\\') + 1) + L"mouse_clicker.ini";
+    // Single instance: a second start just brings the first one forward.
+    g_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    DWORD mutexErr = GetLastError();
+    if (mutexErr == ERROR_ALREADY_EXISTS || mutexErr == ERROR_ACCESS_DENIED) {  // denied = owned by an elevated instance
+        if (HWND other = FindWindowW(L"MouseClickerWnd", nullptr)) {
+            ShowWindow(other, SW_SHOW);
+            ShowWindow(other, SW_RESTORE);
+            SetForegroundWindow(other);
+        }
+        return 0;
+    }
+
+    ChooseIniPath();
     g_groups[0].section = L"mouse";
     g_groups[1].section = L"keyboard";
     LoadSettings();
@@ -652,9 +848,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, 320, 395};
+    RECT rc{0, 0, 320, 425};
     AdjustWindowRect(&rc, style, FALSE);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Auto Clicker", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    std::wstring title = L"Auto Clicker " + VersionW();
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
                                 rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
     g_loading = false;

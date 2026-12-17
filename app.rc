@@ -1,6 +1,8 @@
 #include <windows.h>
 #include "src/version.h"
 
+#pragma code_page(65001)
+
 #define APP_VERSION APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0
 
 1 ICON "assets/app.ico"
@@ -18,6 +20,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Auto Clicker"
+            VALUE "LegalCopyright", "Copyright © 2026 ez2run.com"
             VALUE "FileVersion", APP_VER_STR
             VALUE "InternalName", "mouse_clicker"
             VALUE "OriginalFilename", "mouse_clicker.exe"

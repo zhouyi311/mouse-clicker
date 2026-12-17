@@ -8,12 +8,12 @@ A Windows auto-clicker that is almost embarrassingly small.
 
 | | |
 |---|---|
-| **Download size** | ~215 KB, one `.exe` |
+| **Download size** | ~245 KB, one `.exe` |
 | **Memory** | ~2.4 MB private memory (Task Manager shows ~17 MB working set, mostly shared system pages) |
-| **Idle CPU** | under 1% of a single core while doing nothing |
+| **Idle CPU** | negligible: the click threads just sleep until a hotkey starts them |
 | **Dependencies** | none. Static CRT, links only against Windows' own DLLs. No .NET, no VC++ redistributable, no Electron, no Python |
-| **Install** | none. Double-click and go. Delete the file to uninstall |
-| **Source** | one C++ file, about 500 lines of plain Win32 |
+| **Install** | none. Double-click and go. To uninstall, press **Remove settings...** and delete the exe |
+| **Source** | one C++ file, about 800 lines of plain Win32 |
 | **Network / telemetry** | no telemetry, no background traffic. It only goes online when you press **Check Update** (one request, nothing sent about you) |
 
 Numbers measured on Windows 11 with the release build; yours will vary a little.
@@ -22,12 +22,12 @@ Numbers measured on Windows 11 with the release build; yours will vary a little.
 
 - **Mouse group**: left / right / middle / side 1 / side 2 button, wheel up / wheel down.
 - **Keyboard group**: any single key (click the button, then press the key).
-- Each group has its own enable checkbox, hotkey and interval (ms). Press the hotkey once to start, again to stop. Both groups can run at the same time.
-- **Start/stop beeps**: a quick rising "1-2" when a group starts, a falling "2-1" when it stops (the keyboard group is one octave higher, so you can tell them apart by ear). Untick **Sound** to mute.
-- Closing or minimizing the window hides it to the tray; use the tray menu to exit.
-- "Get Administrator Rights" relaunches the app elevated, which is needed to click into apps running as administrator.
-- **Check Update** looks for a newer release and offers to open the download page. **Website** opens [ez2run.com](https://ez2run.com).
-- Settings are saved to `mouse_clicker.ini` next to the exe.
+- Each group has its own **Enable** checkbox (on the title line), hotkey and interval (ms). Press the hotkey once to start, again to stop. Both groups can run at the same time.
+- **Start/stop beeps**, played as one smooth sound: the mouse group is a quick rising "1-2" on start and a falling "2-1" on stop; the keyboard group is one octave higher and has three notes ("1-2-3" / "3-2-1"), so you can tell them apart by ear. Untick **Sound** to mute.
+- Closing or minimizing the window hides it to the tray (Enter / Esc / OK do the same); use the tray menu to exit. Only one instance runs at a time: starting it again brings the first one forward.
+- **Get Administrator Rights** relaunches the app elevated, which is needed to click into apps running as administrator.
+- **Check Update** looks for a newer release and shows the result on the button itself ("Up to date", "Download 1.x.x", ...). Clicking "Download" opens the release page. **About** has the version and links to [ez2run.com](https://ez2run.com) and GitHub.
+- **Settings** are saved to `mouse_clicker.ini` in `%APPDATA%\AutoClicker`. Tick **Keep settings next to the exe** to make the app fully portable (an ini next to the exe is always used when present). **Remove settings...** deletes the settings file(s) and exits.
 
 ## Build
 
